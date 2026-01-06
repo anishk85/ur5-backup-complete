@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""
+Combined launch file for UR5 + Robotiq Gripper in Gazebo Sim with MoveIt2
+Launches Gazebo, spawns robot, and starts MoveIt move_group
+"""
+
+import os
+from launch import LaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    ExecuteProcess,
+    IncludeLaunchDescription,
+    RegisterEventHandler,
+    TimerAction,
+)
+from launch.event_handlers import OnProcessExit
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+from ament_index_python.packages import get_package_share_directory
+import xacro
+
+
+def generate_launch_description():
+    # Environment variables for Gazebo - using package shares for installed locations
+    gz_ros2_control_share_dir = get_package_share_directory("gz_ros2_control")
+    gz_lib_path = os.path.join(gz_ros2_control_share_dir, 'lib')
+
+    # The CustomRobots package will contain the necessary model and mesh resources
+    custom_robots_share_dir = get_package_share_directory("custom_robots")
+
+    # Paths for resources (models are installed directly under share/custom_robots)
+    ur_share_resources = os.path.join(custom_robots_share_dir, "models", "ur5_gripper")
+    robotiq_share_resources = os.path.join(custom_robots_share_dir, "models")
+
+    # Construct GZ_SIM_RESOURCE_PATH
+    resource_path = f"{ur_share_resources}:{robotiq_share_resources}:{custom_robots_share_dir}"
+    
+    gz_env = {
+        'GZ_SIM_RESOURCE_PATH': f"{resource_path}:{os.environ.get('GZ_SIM_RESOURCE_PATH', '')}",
+        'GZ_SIM_SYSTEM_PLUGIN_PATH': f"{gz_lib_path}:{os.environ.get('GZ_SIM_SYSTEM_PLUGIN_PATH', '')}",
+        'LD_LIBRARY_PATH': f"{gz_lib_path}:{os.environ.get('LD_LIBRARY_PATH', '')}"
+    }
+
+    # Declare arguments
+    declared_arguments = []
+    
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "ur_type",
+            default_value="ur5",
+            description="Type/series of UR robot.",
+        )
+    )
+
+    # Get URDF via xacro
+    custom_robots_share_dir = get_package_share_directory("custom_robots")
+
+    xacro_file = os.path.join(
+        custom_robots_share_dir,
+        "models",
+        "ur5_gripper",
+        "model.urdf.xacro"
+    )
+    
+    controllers_file = os.path.join(
+        custom_robots_share_dir,
+        "params",
+        "ur5_gripper.yaml"
+    )
+    
+    # Process xacro
+    robot_description_content = xacro.process_file(
+        xacro_file,
+        mappings={
+            "ur_type": "ur5",
+            "name": "ur",
+            "prefix": "",
+            "use_fake_hardware": "false",
+            "sim_gazebo": "false",
+            "sim_gz": "true",
+            "simulation_controllers": controllers_file,
+        }
+    ).toxml()
+    
+    robot_description = {"robot_description": robot_description_content}
+
+    # Robot state publisher
+    robot_state_publisher = Node(
+        package="robot_state_publisher",
+        executable="robot_state_publisher",
+        output="screen",
+        parameters=[
+            robot_description,
+            {"use_sim_time": True}
+        ],
+    )
+
+    # Gazebo Sim (Harmonic) - with environment variables
+    # --- Gazebo Simulation ---
+    world_file = os.path.join(
+        get_package_share_directory("robotics_infrastructure"),
+        "Worlds",
+        "pick_and_place_harmonic.world"
+    )
+    
+    gz_cmd = (
+        f'export GZ_SIM_SYSTEM_PLUGIN_PATH="{gz_env["GZ_SIM_SYSTEM_PLUGIN_PATH"]}" && '
+        f'export GZ_SIM_RESOURCE_PATH="{gz_env["GZ_SIM_RESOURCE_PATH"]}" && '
+        f'export LD_LIBRARY_PATH="{gz_env["LD_LIBRARY_PATH"]}" && '
+        f'gz sim -r -v 4 "{world_file}"'
+    )
+    
+    gazebo = ExecuteProcess(
+        cmd=['bash', '-c', gz_cmd],
+        output='screen',
+        shell=False
+    )
+
+    # Spawn robot
+    spawn_entity = Node(
+        package="ros_gz_sim",
+        executable="create",
+        arguments=[
+            "-topic", "robot_description", "-name", "ur5_robotiq",
+            "-allow_renaming", "true",
+            "-x", "0.0", "-y", "0.0", "-z", "0.9", 
+            "-R", "0.0", "-P", "0.0", "-Y", "0.0"
+        ],
+        output="screen",
+    )
+    
+    # --- Static Transform Publisher (World -> Base Link) ---
+    # This aligns RViz with Gazebo since we spawned at Z=0.9
+    static_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="static_transform_publisher",
+        arguments=["0", "0", "0.9", "0", "0", "0", "world", "base_link"],
+        output="screen",
+        parameters=[{"use_sim_time": True}],
+    )
+
+    # Bridge for clock
+    gz_ros2_bridge_clock = Node(
+        package="ros_gz_bridge",
+        executable="parameter_bridge",
+        arguments=["/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock"],
+        output="screen",
+        parameters=[{"use_sim_time": True}],
+    )
+
+    # Load joint state broadcaster
+    load_joint_state_broadcaster = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=["joint_state_broadcaster", "--controller-manager", "/controller_manager"],
+        output="screen",
+        parameters=[{"use_sim_time": True}],
+    )
+
+    # Load arm controller
+    load_joint_trajectory_controller = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=["joint_trajectory_controller", "-c", "/controller_manager"],
+        output="screen",
+        parameters=[{"use_sim_time": True}],
+    )
+    
+    # Load gripper controller
+    load_gripper_controller = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=["gripper_controller", "-c", "/controller_manager"],
+        output="screen",
+        parameters=[{"use_sim_time": True}],
+    )
+
+    # MoveIt configuration from CustomRobots
+    custom_robots_share_dir = get_package_share_directory("custom_robots")
+    moveit_config_path = os.path.join(
+        custom_robots_share_dir,
+        "moveit_config"
+    )
+    
+    # Load MoveIt parameters
+    ompl_planning_yaml = os.path.join(
+        moveit_config_path,
+        "config",
+        "ompl_planning.yaml",
+    )
+    
+    kinematics_yaml = os.path.join(
+        moveit_config_path,
+        "config",
+        "kinematics.yaml",
+    )
+    
+    # SRDF
+    srdf_file = os.path.join(
+        moveit_config_path,
+        "srdf",
+        "ur5_robotiq.srdf",
+    )
+    
+    with open(srdf_file, 'r') as file:
+        robot_description_semantic = {"robot_description_semantic": file.read()}
+    
+    # MoveIt controllers
+    moveit_controllers = os.path.join(
+        moveit_config_path,
+        "config",
+        "controllers.yaml",
+    )
+    
+    # Trajectory execution parameters
+    trajectory_execution = {
+        "moveit_manage_controllers": True,
+        "trajectory_execution.allowed_execution_duration_scaling": 1.2,
+        "trajectory_execution.allowed_goal_duration_margin": 0.5,
+        "trajectory_execution.allowed_start_tolerance": 0.01,
+    }
+    
+    planning_scene_monitor_parameters = {
+        "publish_planning_scene": True,
+        "publish_geometry_updates": True,
+        "publish_state_updates": True,
+        "publish_transforms_updates": True,
+    }
+    
+    # Planning pipeline configuration - only use OMPL, disable CHOMP
+    planning_pipelines_config = {
+        "planning_pipelines": ["ompl"],
+        "default_planning_pipeline": "ompl",
+        "ompl": {
+            "planning_plugin": "ompl_interface/OMPLPlanner",
+            "request_adapters": "default_planner_request_adapters/AddTimeOptimalParameterization default_planner_request_adapters/ResolveConstraintFrames default_planner_request_adapters/FixWorkspaceBounds default_planner_request_adapters/FixStartStateBounds default_planner_request_adapters/FixStartStateCollision default_planner_request_adapters/FixStartStatePathConstraints",
+            "start_state_max_bounds_error": 0.1,
+        }
+    }
+
+    # MoveIt move_group node
+    move_group_node = Node(
+        package="moveit_ros_move_group",
+        executable="move_group",
+        output="screen",
+        parameters=[
+            robot_description,
+            robot_description_semantic,
+            kinematics_yaml,
+            ompl_planning_yaml,
+            planning_pipelines_config,
+            trajectory_execution,
+            moveit_controllers,
+            planning_scene_monitor_parameters,
+            {"use_sim_time": True},
+        ],
+        arguments=['--ros-args', '--log-level', 'moveit_robot_model:=FATAL'],
+    )
+
+    # RViz with MoveIt configuration
+    rviz_config_file = os.path.join(
+        moveit_config_path,
+        "rviz",
+        "moveit.rviz",
+    )
+    
+    rviz_node = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="rviz2",
+        output="log",
+        arguments=["-d", rviz_config_file],
+        parameters=[
+            robot_description,
+            robot_description_semantic,
+            ompl_planning_yaml,
+            kinematics_yaml,
+            {"use_sim_time": True},
+        ],
+    )
+
+    # Delay controller spawning after robot spawn
+    delay_joint_state_broadcaster = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=spawn_entity,
+            on_exit=[load_joint_state_broadcaster],
+        )
+    )
+
+    delay_joint_trajectory_controller = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=load_joint_state_broadcaster,
+            on_exit=[load_joint_trajectory_controller],
+        )
+    )
+    
+    delay_gripper_controller = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=load_joint_trajectory_controller,
+            on_exit=[load_gripper_controller],
+        )
+    )
+    
+    # Delay MoveIt after controllers are loaded
+    delay_move_group = TimerAction(
+        period=5.0,
+        actions=[move_group_node],
+    )
+    
+    delay_rviz = TimerAction(
+        period=7.0,
+        actions=[rviz_node],
+    )
+
+    nodes = [
+        gazebo,
+        robot_state_publisher,
+        spawn_entity,
+        static_tf,
+        gz_ros2_bridge_clock,
+        delay_joint_state_broadcaster,
+        delay_joint_trajectory_controller,
+        delay_gripper_controller,
+        delay_move_group,
+        delay_rviz,
+    ]
+
+    return LaunchDescription(declared_arguments + nodes)
